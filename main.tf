@@ -1,8 +1,18 @@
 # Configure the Azure Provider
+terraform {
+  required_version = ">= 1.0"
+
+  required_providers {
+    azurerm = {
+      source  = "hashicorp/azurerm"
+      version = ">= 4.0"
+    }
+  }
+}
+
 provider "azurerm" {
-  # whilst the `version` attribute is optional, we recommend pinning to a given version of the Provider
-  version = ">= 2.26"
   features {}
+  subscription_id = var.subscription_id
 }
 
 # Create Azure Resource Group
@@ -11,152 +21,165 @@ resource "azurerm_resource_group" "rg" {
   location = var.rg_location
 }
 
-resource "azurerm_app_service_plan" "asp" {
-  name                = var.app_svc_plan 
+# App Service Plan (replaces deprecated azurerm_app_service_plan)
+resource "azurerm_service_plan" "asp" {
+  name                = var.app_svc_plan
   location            = azurerm_resource_group.rg.location
   resource_group_name = azurerm_resource_group.rg.name
-  kind                = "Linux"
-  reserved            = true
-
-  sku {
-    tier = var.app_svc_plan_sku_tier 
-    size = var.app_svc_plan_sku_size 
-  }
+  os_type             = "Linux"
+  sku_name            = var.app_svc_plan_sku
 }
 
-resource "azurerm_app_service" "apsvc" {
-  name                = var.app_svc_name 
+# Linux Web App (replaces deprecated azurerm_app_service)
+resource "azurerm_linux_web_app" "apsvc" {
+  name                = var.app_svc_name
   location            = azurerm_resource_group.rg.location
   resource_group_name = azurerm_resource_group.rg.name
-  app_service_plan_id = azurerm_app_service_plan.asp.id
+  service_plan_id     = azurerm_service_plan.asp.id
 
-  site_config {   
-    /* Provision voting App from https://github.com/Azure-Samples/azure-voting-app-redis */
-    linux_fx_version = "COMPOSE|${filebase64("docker-compose.yaml")}"
+  site_config {
+    application_stack {
+      dotnet_version = "8.0"
+    }
+
     /* 
-    App Service access limited to FrontDoor Only
-    Following are Internal Azure IPs for Frontend Backend and Azure Services from docs here
+    App Service access limited to FrontDoor Only using service tag
     https://docs.microsoft.com/en-us/azure/frontdoor/front-door-faq#how-do-i-lock-down-the-access-to-my-backend-to-only-azure-front-door
     */
+    ip_restriction_default_action = "Deny"
 
-    ip_restriction = [
-      {
-        ip_address                = "147.243.0.0/16",
-        virtual_network_subnet_id = null
-        subnet_id                 = null
-        name                      = "allowfrontdooripv4"
-        description               = "allowfrontdooripv4"
-        priority                  = 300
-        action                    = "Allow"
-      },{
-        ip_address                = "2a01:111:2050::/44",
-        virtual_network_subnet_id = null
-        subnet_id                 = null
-        name                      = "allowfrontdooripv6"
-        description               = "allowfrontdooripv6"
-        priority                  = 350
-        action                    = "Allow"
-      },{
-        ip_address                = "168.63.129.16/32",
-        virtual_network_subnet_id = null
-        subnet_id                 = null
-        name                      = "azureinfrasvcstart"
-        description               = "azureinfrasvcstart"
-        priority                  = 400
-        action                    = "Allow"
-      },{
-        ip_address                = "169.254.169.254/32",
-        virtual_network_subnet_id = null
-        subnet_id                 = null
-        name                      = "azureinfrasvcend "
-        description               = "azureinfrasvcend"
-        priority                  = 450
-        action                    = "Allow"
-      }]
+    ip_restriction {
+      name        = "AllowFrontDoor"
+      service_tag = "AzureFrontDoor.Backend"
+      priority    = 100
+      action      = "Allow"
+      headers {
+        x_azure_fdid = [azurerm_cdn_frontdoor_profile.fd_profile.resource_guid]
+      }
+    }
   }
 
   app_settings = {
-    "DOCKER_REGISTRY_SERVER_URL" = "https://mcr.microsoft.com",
   }
 }
 
-resource "azurerm_frontdoor_firewall_policy" "demowafpolicy" {
+# Azure Front Door Standard/Premium Profile (replaces deprecated azurerm_frontdoor)
+resource "azurerm_cdn_frontdoor_profile" "fd_profile" {
+  name                = var.front_door_name
+  resource_group_name = azurerm_resource_group.rg.name
+  sku_name            = "Premium_AzureFrontDoor" # Required for WAF
+}
+
+# Front Door Endpoint
+resource "azurerm_cdn_frontdoor_endpoint" "fd_endpoint" {
+  name                     = var.front_door_name
+  cdn_frontdoor_profile_id = azurerm_cdn_frontdoor_profile.fd_profile.id
+}
+
+# Front Door Origin Group (replaces backend pool)
+resource "azurerm_cdn_frontdoor_origin_group" "fd_origin_group" {
+  name                     = "appOriginGroup"
+  cdn_frontdoor_profile_id = azurerm_cdn_frontdoor_profile.fd_profile.id
+
+  load_balancing {
+    sample_size                 = 4
+    successful_samples_required = 3
+  }
+
+  health_probe {
+    path                = "/"
+    protocol            = "Https"
+    interval_in_seconds = 30
+    request_type        = "HEAD"
+  }
+
+  session_affinity_enabled = false
+}
+
+# Front Door Origin (replaces backend)
+resource "azurerm_cdn_frontdoor_origin" "fd_origin" {
+  name                          = "appOrigin"
+  cdn_frontdoor_origin_group_id = azurerm_cdn_frontdoor_origin_group.fd_origin_group.id
+
+  enabled                        = true
+  host_name                      = azurerm_linux_web_app.apsvc.default_hostname
+  http_port                      = 80
+  https_port                     = 443
+  origin_host_header             = azurerm_linux_web_app.apsvc.default_hostname
+  priority                       = 1
+  weight                         = 1000
+  certificate_name_check_enabled = true
+}
+
+# Front Door Route (replaces routing rule)
+resource "azurerm_cdn_frontdoor_route" "fd_route" {
+  name                          = "appRoute"
+  cdn_frontdoor_endpoint_id     = azurerm_cdn_frontdoor_endpoint.fd_endpoint.id
+  cdn_frontdoor_origin_group_id = azurerm_cdn_frontdoor_origin_group.fd_origin_group.id
+  cdn_frontdoor_origin_ids      = [azurerm_cdn_frontdoor_origin.fd_origin.id]
+
+  supported_protocols    = ["Http", "Https"]
+  patterns_to_match      = ["/*"]
+  forwarding_protocol    = "HttpsOnly"
+  link_to_default_domain = true
+  https_redirect_enabled = true
+
+  cache {
+    query_string_caching_behavior = "UseQueryString"
+    compression_enabled           = true
+    content_types_to_compress     = ["text/html", "text/javascript", "text/css", "application/javascript", "application/json"]
+  }
+}
+
+# Front Door WAF Policy (replaces deprecated azurerm_frontdoor_firewall_policy)
+resource "azurerm_cdn_frontdoor_firewall_policy" "fd_waf_policy" {
   name                              = "demowafpolicy"
   resource_group_name               = azurerm_resource_group.rg.name
+  sku_name                          = azurerm_cdn_frontdoor_profile.fd_profile.sku_name
   enabled                           = true
   mode                              = "Prevention"
-  custom_block_response_status_code = 403 
-  /*
-
-  custom_block_response_body takes in is a base 64 encoded string, hence this is the base 64 encoded string for 
-  "blocked by frontdoor"
-
-  */
-  custom_block_response_body        = "YmxvY2tlZCBieSBmcm9udGRvb3I="
+  custom_block_response_status_code = 403
+  custom_block_response_body        = "YmxvY2tlZCBieSBmcm9udGRvb3I=" # base64 for "blocked by frontdoor"
 
   managed_rule {
     type    = "DefaultRuleSet"
     version = "1.0"
+    action  = "Block"
   }
 
   managed_rule {
     type    = "Microsoft_BotManagerRuleSet"
     version = "1.0"
+    action  = "Block"
   }
 }
 
-/* Bug/Limitation name of the front door resoure (votingdemofd) has has to be same frontend_endpoint name
-https://github.com/terraform-providers/terraform-provider-azurerm/issues/4495
-*/
-resource "azurerm_frontdoor" "votingdemofd" {
-  name                                         = var.front_end_point
-  resource_group_name                          = azurerm_resource_group.rg.name
-  enforce_backend_pools_certificate_name_check = false
+# Security Policy to associate WAF with Front Door endpoint
+resource "azurerm_cdn_frontdoor_security_policy" "fd_security_policy" {
+  name                     = "appSecurityPolicy"
+  cdn_frontdoor_profile_id = azurerm_cdn_frontdoor_profile.fd_profile.id
 
-  routing_rule {
-    name               = "votingDemoRoutingRule1"
-    accepted_protocols = ["Https"]
-    patterns_to_match  = ["/*"]
-    frontend_endpoints = [var.front_end_point]
-    forwarding_configuration {
-      forwarding_protocol = "HttpsOnly"
-      backend_pool_name   = "votingDemoBackend"
-      cache_enabled = true
-      cache_query_parameter_strip_directive = "StripNone"
-      cache_use_dynamic_compression         = true  
+  security_policies {
+    firewall {
+      cdn_frontdoor_firewall_policy_id = azurerm_cdn_frontdoor_firewall_policy.fd_waf_policy.id
+
+      association {
+        domain {
+          cdn_frontdoor_domain_id = azurerm_cdn_frontdoor_endpoint.fd_endpoint.id
+        }
+        patterns_to_match = ["/*"]
+      }
     }
-
   }
+}
 
-  backend_pool_load_balancing {
-    name = "votingDemoLoadBalancingSettings1"
+# Outputs
+output "frontdoor_endpoint_hostname" {
+  description = "The hostname of the Front Door endpoint"
+  value       = azurerm_cdn_frontdoor_endpoint.fd_endpoint.host_name
+}
 
-  }
-
-  backend_pool_health_probe {
-    name = "votingDemoHealthProbeSetting1"
-    protocol              = "Https"
-  }
-
-  backend_pool {
-    name = "votingDemoBackend"
-    backend {
-      host_header = "${var.app_svc_name}.azurewebsites.net" 
-      address = "${var.app_svc_name}.azurewebsites.net" 
-      http_port   =  80
-      https_port  =  443
-    }
-
-    load_balancing_name = "votingDemoLoadBalancingSettings1"
-    health_probe_name   = "votingDemoHealthProbeSetting1"
-  }
-
-  frontend_endpoint {
-    name                              = var.front_end_point //bug 4495 "votingdemofd"
-    host_name                         = "${var.front_end_point}.azurefd.net"
-    session_affinity_enabled          = false 
-    session_affinity_ttl_seconds      = 0     
-    custom_https_provisioning_enabled = false
-    web_application_firewall_policy_link_id = azurerm_frontdoor_firewall_policy.demowafpolicy.id
-  }
+output "app_service_hostname" {
+  description = "The default hostname of the App Service"
+  value       = azurerm_linux_web_app.apsvc.default_hostname
 }
